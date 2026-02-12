@@ -8,6 +8,7 @@ Uses a reduced hyperparameter grid so the whole run finishes in minutes.
 Usage:
     python tests/smoke_test.py
     python tests/smoke_test.py --device cuda
+    python tests/smoke_test.py --device cuda --batch-size 32 --num-workers 4
     python tests/smoke_test.py --n-samples 200   # even faster
 """
 
@@ -16,6 +17,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import multiprocessing
+import os
 import shutil
 import sys
 import time
@@ -42,7 +45,13 @@ from xgboost import XGBClassifier, XGBRegressor
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from preprocessor import FeatureExtractor  # noqa: E402
+from preprocessor.color_histogram_extractor import ColorHistogramExtractor  # noqa: E402
+from preprocessor.colorfulness_extractor import ColorfulnessExtractor  # noqa: E402
+from preprocessor.complexity_extractor import ComplexityExtractor  # noqa: E402
+from preprocessor.gist_extractor import GISTExtractor  # noqa: E402
+from preprocessor.hog_extractor import HOGExtractor  # noqa: E402
+from preprocessor.image_utils import load_rgb_image  # noqa: E402
+from preprocessor.resnet18_extractor import ResNet18Config, ResNet18Extractor  # noqa: E402
 from scripts.config import (  # noqa: E402
     ARTWORK_COLS,
     ARTIST_COLS,
@@ -87,6 +96,7 @@ FEATURE_SPECS: dict[str, int] = {
 
 HIGH_DIM_FEATURES = ["gist", "hog", "color_histogram", "resnet18"]
 LOW_DIM_FEATURES = ["colorfulness", "complexity"]
+CPU_FEATURE_NAMES = ("gist", "hog", "color_histogram", "colorfulness", "complexity")
 
 GENRE_NAMES = ["Photography", "Print", "Sculpture", "Painting", "Others"]
 
@@ -99,10 +109,30 @@ CLASSIFICATION_TARGETS = [
 
 
 def parse_args() -> argparse.Namespace:
+    cpu_count = os.cpu_count() or 2
+    default_workers = min(cpu_count - 1, 8)
+
     parser = argparse.ArgumentParser(description="Smoke test on sampled data.")
     parser.add_argument("--n-samples", type=int, default=500, help="Sample size")
     parser.add_argument("--device", default=None, help="Torch device (cpu/cuda)")
     parser.add_argument("--keep", action="store_true", help="Keep outputs after test")
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Output directory (default: results/smoke_test).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=64,
+        help="Batch size for ResNet18 GPU inference (default: 64).",
+    )
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=default_workers,
+        help=f"Number of CPU workers for parallel extraction (default: {default_workers}).",
+    )
     return parser.parse_args()
 
 
@@ -148,12 +178,156 @@ def sample_metadata(n: int, out_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 # ===================================================================
-# Step 1: Extract visual features
+# Step 1: Extract visual features (two-phase parallel)
 # ===================================================================
+def _build_artwork_dataset(image_paths: list[str], transform):
+    """Build a PyTorch Dataset that loads and transforms images for ResNet18."""
+    import torch
+    from PIL import Image
+    from torch.utils.data import Dataset
+
+    class ArtworkDataset(Dataset):
+        def __init__(self, paths: list[str], img_transform) -> None:
+            self.paths = paths
+            self.transform = img_transform
+
+        def __len__(self) -> int:
+            return len(self.paths)
+
+        def __getitem__(self, idx: int) -> tuple[int, torch.Tensor, bool]:
+            try:
+                img = Image.open(self.paths[idx]).convert("RGB")
+                tensor = self.transform(img)
+                return idx, tensor, True
+            except Exception:
+                dummy = torch.zeros(3, 224, 224, dtype=torch.float32)
+                return idx, dummy, False
+
+    return ArtworkDataset(image_paths, transform)
+
+
+def _collate_artwork(batch):
+    """Custom collate that separates indices, tensors, and success flags."""
+    import torch
+
+    indices, tensors, flags = zip(*batch)
+    return list(indices), torch.stack(tensors), list(flags)
+
+
+def _extract_resnet18_batched(
+    image_paths: list[str],
+    resnet_array: np.ndarray,
+    device_str: str | None,
+    batch_size: int,
+) -> list[int]:
+    """Phase 1: Extract ResNet18 features in GPU batches."""
+    import torch
+    from torch.utils.data import DataLoader
+
+    logger.info("Phase 1: Initializing ResNet18 (device=%s)", device_str or "auto")
+    extractor = ResNet18Extractor(ResNet18Config(weights="DEFAULT", device=device_str))
+
+    dataset = _build_artwork_dataset(image_paths, extractor._transform)
+
+    dl_workers = min(4, (os.cpu_count() or 2))
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=dl_workers,
+        pin_memory=(extractor.device.type == "cuda"),
+        collate_fn=_collate_artwork,
+        persistent_workers=(dl_workers > 0),
+    )
+
+    failed = []
+    with torch.no_grad():
+        for indices, batch_tensor, flags in tqdm(
+            loader, desc="Phase 1: ResNet18 (GPU)", unit="batch"
+        ):
+            batch_tensor = batch_tensor.to(extractor.device)
+            logits = extractor._model(batch_tensor).detach().cpu().numpy().astype(np.float32)
+
+            for i, idx in enumerate(indices):
+                if flags[i]:
+                    resnet_array[idx] = logits[i]
+                else:
+                    failed.append(idx)
+
+    del extractor
+    torch.cuda.empty_cache()
+
+    logger.info("Phase 1 complete. %d images failed.", len(failed))
+    return failed
+
+
+# Module-level globals for worker processes (set by initializer)
+_worker_extractors: dict | None = None
+
+
+def _cpu_extract_worker_init() -> None:
+    """Initialize per-worker extractor instances (called once per worker)."""
+    global _worker_extractors  # noqa: PLW0603
+    _worker_extractors = {
+        "gist": GISTExtractor(),
+        "hog": HOGExtractor(),
+        "color_histogram": ColorHistogramExtractor(),
+        "colorfulness": ColorfulnessExtractor(),
+        "complexity": ComplexityExtractor(),
+    }
+
+
+def _cpu_extract_one(args: tuple[int, str]) -> tuple[int, dict[str, np.ndarray] | None]:
+    """Extract all CPU features for a single image. Runs in worker process."""
+    idx, path = args
+    try:
+        image = load_rgb_image(path)
+        results = {}
+        for name, ext in _worker_extractors.items():
+            results[name] = ext.extract(image).flatten().astype(np.float32)
+        return idx, results
+    except Exception:
+        return idx, None
+
+
+def _extract_cpu_features_parallel(
+    image_paths: list[str],
+    arrays: dict[str, np.ndarray],
+    num_workers: int,
+) -> list[int]:
+    """Phase 2: Extract CPU features in parallel via multiprocessing.Pool."""
+    n = len(image_paths)
+    work_items = list(enumerate(image_paths))
+
+    logger.info("Phase 2: CPU extraction with %d workers", num_workers)
+
+    failed = []
+    chunksize = max(1, n // (num_workers * 8))
+    chunksize = min(chunksize, 64)
+
+    with multiprocessing.Pool(
+        processes=num_workers,
+        initializer=_cpu_extract_worker_init,
+    ) as pool:
+        results_iter = pool.imap_unordered(_cpu_extract_one, work_items, chunksize=chunksize)
+
+        for idx, feat_dict in tqdm(results_iter, total=n, desc="Phase 2: CPU features", unit="img"):
+            if feat_dict is None:
+                failed.append(idx)
+            else:
+                for name in CPU_FEATURE_NAMES:
+                    arrays[name][idx] = feat_dict[name]
+
+    logger.info("Phase 2 complete. %d images failed.", len(failed))
+    return failed
+
+
 def extract_features(
     df: pd.DataFrame,
     features_dir: Path,
     device: str | None,
+    batch_size: int,
+    num_workers: int,
 ) -> None:
     logger.info("=" * 60)
     logger.info("STEP 1: Extracting visual features (%d images)", len(df))
@@ -161,29 +335,29 @@ def extract_features(
 
     features_dir.mkdir(parents=True, exist_ok=True)
     n = len(df)
-    extractor = FeatureExtractor(resnet_weights="DEFAULT", device=device)
+    image_paths = df["img_abspath"].astype(str).tolist()
 
     arrays: dict[str, np.ndarray] = {
         name: np.zeros((n, dim), dtype=np.float32)
         for name, dim in FEATURE_SPECS.items()
     }
-    case_ids: list[str] = []
-    failed: list[int] = []
 
-    for idx in tqdm(range(n), desc="Extracting features"):
-        row = df.iloc[idx]
-        case_ids.append(str(row[CASE_ID_COL]))
-        try:
-            result = extractor.extract_from_path(str(row["img_abspath"]))
-            feat_dict = result.as_dict()
-            for name in FEATURE_SPECS:
-                arrays[name][idx] = feat_dict[name].flatten().astype(np.float32)
-        except Exception as e:
-            logger.warning("Failed idx=%d: %s", idx, e)
-            failed.append(idx)
+    # Phase 1: ResNet18 (GPU-batched)
+    resnet_failed = _extract_resnet18_batched(
+        image_paths, arrays["resnet18"], device, batch_size,
+    )
+
+    # Phase 2: CPU extractors (multiprocessed)
+    cpu_failed = _extract_cpu_features_parallel(
+        image_paths, arrays, num_workers,
+    )
+
+    failed = sorted(set(resnet_failed) | set(cpu_failed))
 
     for name in FEATURE_SPECS:
         np.save(features_dir / f"{name}_features.npy", arrays[name])
+
+    case_ids = df[CASE_ID_COL].astype(str).tolist()
     np.save(features_dir / "case_id_order.npy", np.array(case_ids, dtype=object))
 
     logger.info("Extracted features: %d OK, %d failed", n - len(failed), len(failed))
@@ -301,6 +475,7 @@ def grid_search_xgb(
     X_val: np.ndarray,
     y_val: np.ndarray,
     model_id: str,
+    xgb_device: str = "cpu",
 ) -> dict[str, float | int]:
     best_r2 = -np.inf
     best_params: dict[str, float | int] = {}
@@ -315,6 +490,8 @@ def grid_search_xgb(
                 early_stopping_rounds=EARLY_STOPPING,
                 eval_metric="rmse",
                 verbosity=0,
+                n_jobs=-1,
+                device=xgb_device,
             )
             model.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
             y_pred = model.predict(X_val)
@@ -339,6 +516,7 @@ def train_single_model(
     model_id: str,
     models_dir: Path,
     features_dir: Path,
+    xgb_device: str = "cpu",
 ) -> dict:
     """Grid search -> retrain -> evaluate. Returns result dict."""
     train_idx = np.where(train_mask)[0]
@@ -360,6 +538,7 @@ def train_single_model(
         X_train[sub_idx], y_train[sub_idx],
         X_train[val_idx], y_train[val_idx],
         model_id,
+        xgb_device=xgb_device,
     )
 
     final = XGBRegressor(
@@ -368,6 +547,8 @@ def train_single_model(
         learning_rate=float(params["learning_rate"]),
         random_state=RANDOM_SEED,
         verbosity=0,
+        n_jobs=-1,
+        device=xgb_device,
     )
     final.fit(X_train, y_train)
     y_pred = final.predict(X_test)
@@ -381,7 +562,7 @@ def train_single_model(
     return {"r2": round(r2, 4), "rmse": round(rmse, 4), **params}
 
 
-def train_models(features_dir: Path, models_dir: Path, metrics_dir: Path) -> None:
+def train_models(features_dir: Path, models_dir: Path, metrics_dir: Path, xgb_device: str = "cpu") -> None:
     logger.info("=" * 60)
     logger.info("STEP 3: Training models")
     logger.info("=" * 60)
@@ -419,6 +600,7 @@ def train_models(features_dir: Path, models_dir: Path, metrics_dir: Path) -> Non
         X = np.load(features_dir / ffile)
         table1[mid] = train_single_model(
             X, y, train_mask, test_mask, mid, models_dir, features_dir,
+            xgb_device=xgb_device,
         )
 
     with open(metrics_dir / "table1_results.json", "w") as f:
@@ -433,6 +615,7 @@ def train_models(features_dir: Path, models_dir: Path, metrics_dir: Path) -> Non
         X = np.load(features_dir / ffile)
         fig2[mid] = train_single_model(
             X, y, train_mask, test_mask, mid, models_dir, features_dir,
+            xgb_device=xgb_device,
         )
 
     # Prof baseline
@@ -471,18 +654,21 @@ def train_models(features_dir: Path, models_dir: Path, metrics_dir: Path) -> Non
         X_vis = np.load(features_dir / f"visual_market_{mname}_12.npy")
         table3[f"visual_{mname}"] = train_single_model(
             X_vis, y, m_train, m_test, f"visual_{mname}", models_dir, features_dir,
+            xgb_device=xgb_device,
         )
 
         # Social no prof
         X_soc = np.load(features_dir / "social_no_prof.npy")
         table3[f"social_no_prof_{mname}"] = train_single_model(
             X_soc, y, m_train, m_test, f"social_no_prof_{mname}", models_dir, features_dir,
+            xgb_device=xgb_device,
         )
 
         # Social with prof
         X_sp = np.load(features_dir / "social_with_prof.npy")
         table3[f"social_with_prof_{mname}"] = train_single_model(
             X_sp, y, m_train, m_test, f"social_with_prof_{mname}", models_dir, features_dir,
+            xgb_device=xgb_device,
         )
 
     with open(metrics_dir / "table3_results.json", "w") as f:
@@ -494,7 +680,7 @@ def train_models(features_dir: Path, models_dir: Path, metrics_dir: Path) -> Non
 # ===================================================================
 # Step 4: Classification (Table 2)
 # ===================================================================
-def classify_metadata(df: pd.DataFrame, features_dir: Path, metrics_dir: Path) -> None:
+def classify_metadata(df: pd.DataFrame, features_dir: Path, metrics_dir: Path, xgb_device: str = "cpu") -> None:
     logger.info("=" * 60)
     logger.info("STEP 4: Classification (Table 2)")
     logger.info("=" * 60)
@@ -525,6 +711,8 @@ def classify_metadata(df: pd.DataFrame, features_dir: Path, metrics_dir: Path) -
             n_estimators=100, max_depth=4, learning_rate=0.1,
             random_state=RANDOM_SEED, eval_metric="mlogloss", verbosity=0,
             num_class=n_classes if n_classes > 2 else None,
+            n_jobs=-1,
+            device=xgb_device,
         )
         clf.fit(X_train, y_train)
         xgb_acc = accuracy_score(y_test, clf.predict(X_test))
@@ -568,7 +756,7 @@ def generate_figures(
     logger.info("Figure 1a: UMAP")
     X_vis = np.load(features_dir / "visual_full_102.npy")
     genre_labels = df[GENRE_COLS].values.argmax(axis=1)
-    reducer = UMAP(n_components=2, random_state=RANDOM_SEED, n_neighbors=15, min_dist=0.1)
+    reducer = UMAP(n_components=2, random_state=RANDOM_SEED, n_neighbors=15, min_dist=0.1, n_jobs=-1)
     embedding = reducer.fit_transform(X_vis)
 
     fig, ax = plt.subplots(figsize=(8, 6))
@@ -790,7 +978,7 @@ def main() -> None:
     t0 = time.time()
 
     # Test workspace
-    smoke_dir = REPO_ROOT / "results" / "smoke_test"
+    smoke_dir = Path(args.output_dir) if args.output_dir else REPO_ROOT / "results" / "smoke_test"
     features_dir = smoke_dir / "features"
     models_dir = smoke_dir / "models"
     metrics_dir = smoke_dir / "metrics"
@@ -804,17 +992,20 @@ def main() -> None:
     df_sampled, _ = sample_metadata(n, smoke_dir)
     actual_n = len(df_sampled)
 
-    # Step 1: Extract features
-    extract_features(df_sampled, features_dir, args.device)
+    # Resolve XGBoost device: "cuda" if user passed --device cuda, else "cpu"
+    xgb_device = "cuda" if args.device and "cuda" in args.device else "cpu"
+
+    # Step 1: Extract features (two-phase parallel)
+    extract_features(df_sampled, features_dir, args.device, args.batch_size, args.num_workers)
 
     # Step 2: Prepare features
     prepare_features(df_sampled, features_dir)
 
-    # Step 3: Train models
-    train_models(features_dir, models_dir, metrics_dir)
+    # Step 3: Train models (GPU-accelerated XGBoost + n_jobs=-1)
+    train_models(features_dir, models_dir, metrics_dir, xgb_device=xgb_device)
 
-    # Step 4: Classification
-    classify_metadata(df_sampled, features_dir, metrics_dir)
+    # Step 4: Classification (GPU-accelerated XGBoost + n_jobs=-1)
+    classify_metadata(df_sampled, features_dir, metrics_dir, xgb_device=xgb_device)
 
     # Step 5: Figures
     generate_figures(df_sampled, features_dir, models_dir, figures_dir)
@@ -836,4 +1027,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    multiprocessing.set_start_method("fork", force=True)
     main()

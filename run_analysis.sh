@@ -2,17 +2,29 @@
 # Full pipeline: extract features, prepare, train, classify, generate figures.
 #
 # Usage:
-#   bash run_analysis.sh              # CPU (default)
-#   bash run_analysis.sh --device cuda  # GPU
+#   bash run_analysis.sh                              # GPU (default for this machine)
+#   bash run_analysis.sh --device cpu                 # CPU only
+#   bash run_analysis.sh --batch-size 32              # Smaller batches (less VRAM)
+#   bash run_analysis.sh --num-workers 3              # Fewer CPU workers
 #
 # Logs are written to both the terminal and a timestamped log file.
 
 set -euo pipefail
 
-DEVICE="cpu"
-if [[ "${1:-}" == "--device" && -n "${2:-}" ]]; then
-    DEVICE="$2"
-fi
+# Defaults tuned for this machine (6 CPUs, RTX 2080 8GB, 16GB RAM)
+DEVICE="cuda"
+BATCH_SIZE=16
+NUM_WORKERS=2
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --device)      DEVICE="$2";      shift 2 ;;
+        --batch-size)  BATCH_SIZE="$2";  shift 2 ;;
+        --num-workers) NUM_WORKERS="$2"; shift 2 ;;
+        *) echo "Unknown argument: $1"; exit 1 ;;
+    esac
+done
 
 CONDA_ENV="art-auction"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -25,8 +37,10 @@ LOG_FILE="$LOG_DIR/run_analysis_${TIMESTAMP}.log"
 echo "=========================================="
 echo "  Artwork Price Prediction Pipeline"
 echo "=========================================="
-echo "Device:    $DEVICE"
-echo "Log file:  $LOG_FILE"
+echo "Device:      $DEVICE"
+echo "Batch size:  $BATCH_SIZE"
+echo "CPU workers: $NUM_WORKERS"
+echo "Log file:    $LOG_FILE"
 echo "Started:   $(date)"
 echo "=========================================="
 
@@ -56,7 +70,7 @@ run_step() {
 }
 
 # Pipeline
-run_step 1 "Extract visual features"  scripts/01_extract_visual_features.py --device "$DEVICE"
+run_step 1 "Extract visual features"  scripts/01_extract_visual_features.py --device "$DEVICE" --batch-size "$BATCH_SIZE" --num-workers "$NUM_WORKERS"
 run_step 2 "Prepare feature matrices" scripts/02_prepare_features.py
 run_step 3 "Train models"             scripts/03_train_models.py
 run_step 4 "Classify metadata"        scripts/04_classify_metadata.py

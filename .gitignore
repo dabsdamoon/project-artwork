@@ -3,3 +3,4 @@ metadata/*
 results/
 *.csv
 logs/
+__pycache__/
